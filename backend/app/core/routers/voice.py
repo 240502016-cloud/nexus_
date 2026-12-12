@@ -28,6 +28,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSock
 from app.config import settings
 from app.core.auth import claims_match_user, decode_user_claims, get_current_user
 from app.core.models import Channel, ChannelType, ServerMember, User
+from app.core.whiteboard import MessageRateLimiter, whiteboard_store
 from app.database import SessionLocal
 
 
@@ -320,6 +321,40 @@ def voice_ice_servers(current_user: User = Depends(get_current_user)) -> dict:
     return {"ice_servers": ice_servers, "expires_at": expires_at}
 
 
+WHITEBOARD_MESSAGES = frozenset({"wb-stroke", "wb-sync", "wb-clear", "wb-undo"})
+
+
+async def _handle_whiteboard_message(
+    channel_id: int,
+    user_id: int,
+    username: str,
+    msg_type: str,
+    data: dict,
+    websocket: WebSocket,
+) -> None:
+    """Ortak tahta mesajlarını uygular ve kanaldaki diğer katılımcılara yayınlar."""
+    if msg_type == "wb-sync":
+        await websocket.send_json({"type": "wb-state", "strokes": whiteboard_store.snapshot(channel_id)})
+    elif msg_type == "wb-stroke":
+        result = whiteboard_store.apply_stroke(channel_id, user_id, data)
+        if result is None:
+            return
+        message, evicted = result
+        await voice_manager.broadcast(channel_id, message, exclude_user_id=user_id)
+        if evicted:
+            await voice_manager.broadcast(channel_id, {"type": "wb-remove", "ids": evicted})
+    elif msg_type == "wb-clear":
+        if whiteboard_store.clear(channel_id):
+            await voice_manager.broadcast(
+                channel_id,
+                {"type": "wb-clear", "user_id": user_id, "username": username},
+            )
+    elif msg_type == "wb-undo":
+        removed = whiteboard_store.undo(channel_id, user_id)
+        if removed:
+            await voice_manager.broadcast(channel_id, {"type": "wb-remove", "ids": [removed]})
+
+
 @router.websocket("/channels/{channel_id}/voice")
 async def voice_socket(websocket: WebSocket, channel_id: int, token: str = Query(...)):
     db = SessionLocal()
@@ -370,6 +405,7 @@ async def voice_socket(websocket: WebSocket, channel_id: int, token: str = Query
     )
     await _notify_voice_state(channel_id)
 
+    whiteboard_limiter = MessageRateLimiter()
     try:
         while True:
             raw = await websocket.receive_text()
@@ -426,6 +462,9 @@ async def voice_socket(websocket: WebSocket, channel_id: int, token: str = Query
                     exclude_user_id=user_id,
                 )
                 await _notify_voice_state(channel_id)
+            elif msg_type in WHITEBOARD_MESSAGES:
+                if whiteboard_limiter.allow():
+                    await _handle_whiteboard_message(channel_id, user_id, username, msg_type, data, websocket)
             elif msg_type == "speaking":
                 speaking = bool(data.get("speaking"))
                 voice_manager.set_speaking(channel_id, user_id, speaking)
@@ -445,3 +484,6 @@ async def voice_socket(websocket: WebSocket, channel_id: int, token: str = Query
         if removed:
             await voice_manager.broadcast(channel_id, {"type": "peer-left", "user_id": user_id})
             await _notify_voice_state(channel_id, recipients_before)
+            # Kanalda kimse kalmadıysa ortak tahta bellekten silinir.
+            if not voice_manager.roster(channel_id):
+                whiteboard_store.drop(channel_id)

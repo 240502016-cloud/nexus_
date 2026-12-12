@@ -27,6 +27,9 @@ export default defineConfig(({ mode }) => {
       },
     ],
     build: {
+      // AudioWorklet betikleri (?url) ayrı dosya olarak kalmalı: data: adresine gömülürlerse
+      // CSP (script-src 'self') addModule çağrısını engeller ve gürültü kapısı/yayın sesi çalışmaz.
+      assetsInlineLimit: (filePath: string) => (/\.js$/.test(filePath) ? false : undefined),
       rollupOptions: {
         input: {
           // Ana istemci ve Nexus Lab ayrı belgelerdir: Lab kendi penceresinde açılır ve

@@ -1,6 +1,6 @@
 {
   "name": "nexus-desktop",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "private": true,
   "author": "Nexus Communication Platform",
   "description": "Nexus Communication Platform Windows desktop client",
@@ -12,8 +12,9 @@
     "dev:electron": "wait-on http://127.0.0.1:5173 && cross-env NEXUS_DESKTOP_DEV_URL=http://127.0.0.1:5173 electron .",
     "build:frontend": "npm --prefix ../frontend run build:desktop",
     "build:icon": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/generate-icon.ps1",
-    "pack": "npm run build:icon && npm run build:frontend && electron-builder --dir",
-    "dist": "npm run build:icon && npm run build:frontend && electron-builder --win nsis",
+    "build:audio-capture": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-audio-capture.ps1",
+    "pack": "npm run build:icon && npm run build:audio-capture && npm run build:frontend && electron-builder --dir",
+    "dist": "npm run build:icon && npm run build:audio-capture && npm run build:frontend && electron-builder --win nsis",
     "postinstall": "electron-builder install-app-deps"
   },
   "dependencies": {
@@ -46,11 +47,15 @@
       {
         "from": "../frontend/dist",
         "to": "frontend"
+      },
+      {
+        "from": "native/NexusAudioCapture.exe",
+        "to": "native/NexusAudioCapture.exe"
       }
     ],
     "win": {
       "icon": "assets/icon.ico",
-      "verifyUpdateCodeSignature": true,
+      "verifyUpdateCodeSignature": false,
       "signtoolOptions": {
         "publisherName": "Nexus Communication Platform"
       },
@@ -75,7 +80,7 @@
     },
     "publish": {
       "provider": "generic",
-      "url": "https://cekin.gen.tr/desktop-updates"
+      "url": "https://nexus.cekin.gen.tr/desktop-updates"
     },
     "electronUpdaterCompatibility": ">=2.16"
   }

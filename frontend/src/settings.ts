@@ -140,8 +140,14 @@ export interface VoiceSettings {
   themeSoundEffects: boolean;
   // Ses işleme (getUserMedia MediaTrackConstraints'e uygulanır).
   noiseSuppression: boolean;
+  /** Gürültü engelleme açıkken tarayıcınınki yerine yerel RNNoise (yapay zekâ) modelini kullan. */
+  noiseSuppressionAi: boolean;
+  /** Gürültü kapısı: 0 = kapalı, aksi hâlde dBFS cinsinden açılma eşiği (-80…-20). */
+  noiseGateLevel: number;
   echoCancellation: boolean;
   autoGainControl: boolean;
+  /** Paylaş penceresinde "sesi de paylaş" seçeneğinin son tercihi. */
+  screenShareAudio: boolean;
   // Bildirimler.
   desktopNotifications: boolean; // mesaj ve çağrı için işletim sistemi bildirimi
   messageNotifications: boolean; // uygulama içi kenar bildirimi
@@ -155,6 +161,8 @@ export interface VoiceSettings {
   desktopOpenAtLogin: boolean;
   desktopStartMinimized: boolean;
   desktopAutoCheckUpdates: boolean;
+  /** Kullanıcı otomatik güncelleme kutusunu kendisi değiştirdi mi (eski "kapalı" varsayılanı ayırmak için). */
+  desktopAutoUpdateChoice: boolean;
   desktopOverlayEnabled: boolean;
   desktopPushToTalkKey: string;
   desktopToggleMuteKey: string;
@@ -162,10 +170,18 @@ export interface VoiceSettings {
   desktopFocusAppKey: string;
 }
 
+/** Gürültü kapısı kapalıysa 0, açıksa dBFS cinsinden açılma eşiği (-80…-20). */
+export function normalizeNoiseGateLevel(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value >= 0) return 0;
+  return Math.max(-80, Math.min(-20, Math.round(value)));
+}
+
 export function buildAudioConstraints(settings: VoiceSettings): MediaTrackConstraints {
   return {
     ...(settings.inputDeviceId ? { deviceId: { exact: settings.inputDeviceId } } : {}),
-    noiseSuppression: settings.noiseSuppression,
+    // RNNoise açıkken tarayıcının gürültü engellemesi kapatılır: iki model art arda çalışınca
+    // ses "su altından" gelir gibi olur. RNNoise yüklenemezse çağıran tarafı bunu geri açar.
+    noiseSuppression: settings.noiseSuppression && !settings.noiseSuppressionAi,
     echoCancellation: settings.echoCancellation,
     autoGainControl: settings.autoGainControl,
     channelCount: { ideal: 1 },
@@ -192,8 +208,11 @@ export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   highFidelityStreamAudio: true,
   themeSoundEffects: true,
   noiseSuppression: true,
+  noiseSuppressionAi: true,
+  noiseGateLevel: 0,
   echoCancellation: true,
   autoGainControl: true,
+  screenShareAudio: true,
   desktopNotifications: false,
   messageNotifications: true,
   mentionNotifications: true,
@@ -203,7 +222,8 @@ export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   desktopCloseBehavior: "tray",
   desktopOpenAtLogin: false,
   desktopStartMinimized: false,
-  desktopAutoCheckUpdates: false,
+  desktopAutoCheckUpdates: true,
+  desktopAutoUpdateChoice: false,
   desktopOverlayEnabled: false,
   desktopPushToTalkKey: "CapsLock",
   desktopToggleMuteKey: "Ctrl+Shift+KeyM",
@@ -255,8 +275,11 @@ export function loadVoiceSettings(): VoiceSettings {
       videoFrameRate: parsed.videoFrameRate === 30 ? 30 : 60,
       screenShareMode: parsed.screenShareMode === "detail" ? "detail" : "motion",
       noiseSuppression: boolWithDefault(parsed.noiseSuppression, true),
+      noiseSuppressionAi: boolWithDefault(parsed.noiseSuppressionAi, true),
+      noiseGateLevel: normalizeNoiseGateLevel(parsed.noiseGateLevel),
       echoCancellation: boolWithDefault(parsed.echoCancellation, true),
       autoGainControl: boolWithDefault(parsed.autoGainControl, true),
+      screenShareAudio: boolWithDefault(parsed.screenShareAudio, true),
       desktopNotifications: boolWithDefault(parsed.desktopNotifications, false),
       messageNotifications: boolWithDefault(parsed.messageNotifications, true),
       mentionNotifications: boolWithDefault(parsed.mentionNotifications, true),
@@ -266,7 +289,12 @@ export function loadVoiceSettings(): VoiceSettings {
       desktopCloseBehavior: parsed.desktopCloseBehavior === "quit" ? "quit" : "tray",
       desktopOpenAtLogin: boolWithDefault(parsed.desktopOpenAtLogin, false),
       desktopStartMinimized: boolWithDefault(parsed.desktopStartMinimized, false),
-      desktopAutoCheckUpdates: boolWithDefault(parsed.desktopAutoCheckUpdates, false),
+      // 1.0.2 öncesinde varsayılan "kapalı"ydı; kullanıcı kutuyu kendisi kapatmadıysa açık sayılır.
+      desktopAutoCheckUpdates:
+        parsed.desktopAutoUpdateChoice === true
+          ? boolWithDefault(parsed.desktopAutoCheckUpdates, true)
+          : true,
+      desktopAutoUpdateChoice: parsed.desktopAutoUpdateChoice === true,
       desktopOverlayEnabled: boolWithDefault(parsed.desktopOverlayEnabled, false),
       desktopPushToTalkKey: keybindWithDefault(parsed.desktopPushToTalkKey, "CapsLock"),
       desktopToggleMuteKey: keybindWithDefault(parsed.desktopToggleMuteKey, "Ctrl+Shift+KeyM"),

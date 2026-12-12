@@ -42,6 +42,15 @@ export interface DesktopUpdateStatus {
   percent?: number;
 }
 
+export interface DesktopScreenSource {
+  id: string;
+  name: string;
+  kind: "screen" | "window";
+  /** PNG data URL küçük resim; pencere küçültülmüşse null olabilir. */
+  thumbnail: string | null;
+  icon: string | null;
+}
+
 interface NexusDesktopBridge {
   readonly isDesktop: true;
   readonly serverUrl: string;
@@ -53,6 +62,13 @@ interface NexusDesktopBridge {
   configureKeybinds(keybinds: DesktopKeybinds): Promise<{ globalPttAvailable: boolean; errors: string[] }>;
   updateVoiceState(state: DesktopVoiceState): void;
   showNotification(options: { title: string; body: string; tag?: string }): Promise<void>;
+  getScreenSources?(): Promise<DesktopScreenSource[]>;
+  chooseScreenSource?(choice: { id: string; audio: boolean }): Promise<void>;
+  isShareAudioSupported?(): Promise<boolean>;
+  startShareAudio?(sourceId: string): Promise<boolean>;
+  stopShareAudio?(): Promise<void>;
+  onShareAudioData?(listener: (chunk: Uint8Array) => void): () => void;
+  onShareAudioEnded?(listener: () => void): () => void;
   openOverlay(): Promise<void>;
   closeOverlay(): Promise<void>;
   checkForUpdates(): Promise<DesktopUpdateStatus>;
@@ -111,6 +127,48 @@ export const desktopBridge = {
 
   async showNotification(options: { title: string; body: string; tag?: string }): Promise<void> {
     await window.nexusDesktop?.showNotification(options);
+  },
+
+  /** Uygulama içi paylaşım seçicisi destekleniyorsa kaynak listesi, değilse null. */
+  async getScreenSources(): Promise<DesktopScreenSource[] | null> {
+    const bridge = window.nexusDesktop;
+    if (!bridge?.getScreenSources || !bridge.chooseScreenSource) return null;
+    return bridge.getScreenSources();
+  },
+
+  async chooseScreenSource(choice: { id: string; audio: boolean }): Promise<void> {
+    await window.nexusDesktop?.chooseScreenSource?.(choice);
+  },
+
+  /** Nexus'un kendi sesini dışarıda bırakan yayın sesi yardımcısı bu bilgisayarda çalışır mı. */
+  async isShareAudioSupported(): Promise<boolean> {
+    const bridge = window.nexusDesktop;
+    if (!bridge?.isShareAudioSupported || !bridge.startShareAudio || !bridge.onShareAudioData) return false;
+    try {
+      return await bridge.isShareAudioSupported();
+    } catch {
+      return false;
+    }
+  },
+
+  async startShareAudio(sourceId: string): Promise<boolean> {
+    try {
+      return (await window.nexusDesktop?.startShareAudio?.(sourceId)) ?? false;
+    } catch {
+      return false;
+    }
+  },
+
+  stopShareAudio(): void {
+    void window.nexusDesktop?.stopShareAudio?.().catch(() => undefined);
+  },
+
+  onShareAudioData(listener: (chunk: Uint8Array) => void): () => void {
+    return window.nexusDesktop?.onShareAudioData?.(listener) ?? (() => undefined);
+  },
+
+  onShareAudioEnded(listener: () => void): () => void {
+    return window.nexusDesktop?.onShareAudioEnded?.(listener) ?? (() => undefined);
   },
 
   async openOverlay(): Promise<void> {

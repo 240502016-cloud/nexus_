@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import type { RemoteVideoStream, VoiceChannelState, VoiceParticipant } from "../hooks/useVoiceChannel";
 import type { User } from "../types";
 import { Icon } from "./Icon";
+import { Whiteboard } from "./Whiteboard";
 
 function initials(name: string): string {
   return name.split(/\s+/).map((part) => part[0]).join("").slice(0, 2).toUpperCase();
@@ -158,6 +159,21 @@ export function VideoStage({
   // Tam ekranda kontroller fare alt şeride inene kadar gizli durur.
   const [controlsRevealed, setControlsRevealed] = useState(false);
   const [focusedTileKey, setFocusedTileKey] = useState<string | null>(null);
+  const [boardOpen, setBoardOpen] = useState(false);
+  // Tahta kapalıyken biri çizerse düğmede küçük bir nokta yanar.
+  const [boardActivity, setBoardActivity] = useState(false);
+  const boardOpenRef = useRef(boardOpen);
+  boardOpenRef.current = boardOpen;
+  const { subscribeWhiteboard } = voice;
+
+  useEffect(() => subscribeWhiteboard((message) => {
+    if (message.type === "wb-stroke" && !boardOpenRef.current) setBoardActivity(true);
+  }), [subscribeWhiteboard]);
+
+  function toggleBoard() {
+    setBoardOpen((open) => !open);
+    setBoardActivity(false);
+  }
   const remotes = useMemo(() => [...voice.remoteStreams.values()], [voice.remoteStreams]);
   const streamFor = (userId: number, kind: "camera" | "screen") =>
     remotes.find((item: RemoteVideoStream) => item.userId === userId && item.kind === kind)?.stream ?? null;
@@ -304,15 +320,27 @@ export function VideoStage({
     >
       {toolbarTarget
         ? createPortal(
-            <button
-              type="button"
-              className="toolbar-action channel-tool--fullscreen"
-              onClick={() => void toggleFullscreen()}
-              title="Sahneyi tam ekran göster"
-            >
-              <Icon name="screen" />
-              <span>Tam ekran</span>
-            </button>,
+            <>
+              <button
+                type="button"
+                className={boardOpen ? "toolbar-action channel-tool--board is-active" : "toolbar-action channel-tool--board"}
+                onClick={toggleBoard}
+                title={boardOpen ? "Tahtayı kapat" : "Ortak çizim tahtası"}
+              >
+                <Icon name="brush" />
+                <span>Tahta</span>
+                {boardActivity && !boardOpen ? <i className="channel-tool__dot" aria-label="Yeni çizim" /> : null}
+              </button>
+              <button
+                type="button"
+                className="toolbar-action channel-tool--fullscreen"
+                onClick={() => void toggleFullscreen()}
+                title="Sahneyi tam ekran göster"
+              >
+                <Icon name="screen" />
+                <span>Tam ekran</span>
+              </button>
+            </>,
             toolbarTarget,
           )
         : null}
@@ -329,6 +357,7 @@ export function VideoStage({
             <button className={voice.deafened ? "stage-control stage-control--danger" : "stage-control"} onClick={voice.toggleDeafen} title={voice.deafened ? "Dinle" : "Sağırlaştır"}><Icon name={voice.deafened ? "headphonesOff" : "headphones"} /><span>{voice.deafened ? "Dinle" : "Sağırlaştır"}</span></button>
             <button className={voice.cameraEnabled ? "stage-control stage-control--active" : "stage-control"} onClick={voice.toggleCamera} title="Kamera"><Icon name="camera" /><span>Kamera</span></button>
             <button className={voice.screenShareEnabled ? "stage-control stage-control--active" : "stage-control"} onClick={voice.toggleScreenShare} title="Ekran paylaş"><Icon name="screen" /><span>Paylaş</span></button>
+            <button className={boardOpen ? "stage-control stage-control--active" : "stage-control"} onClick={toggleBoard} title="Ortak çizim tahtası"><Icon name="brush" /><span>Tahta</span></button>
           </div>
           <div className="video-stage__control-group" aria-label="Sahne görünümü">
             <button className="stage-control" onClick={() => void hideStage()} title="Sahneyi gizle"><Icon name="hash" /><span>Sahneyi gizle</span></button>
@@ -339,7 +368,9 @@ export function VideoStage({
           </div>
         </div>
       ) : null}
-      {focusedTile ? (
+      {boardOpen ? (
+        <Whiteboard voice={voice} currentUserId={currentUser.id} onClose={toggleBoard} />
+      ) : focusedTile ? (
         <div className="voice-focus-layout">
           {renderTile(focusedTile, true)}
         </div>

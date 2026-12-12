@@ -19,6 +19,7 @@ import { ServerSettingsPanel } from "./components/ServerSettingsPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { ThemeStage } from "./components/ThemeStage";
 import { installThemeEffects, stampHanko } from "./themeEffects";
+import { ScreenSharePicker } from "./components/ScreenSharePicker";
 import { VideoStage } from "./components/VideoStage";
 import { desktopBridge, labUrl } from "./desktopBridge";
 // Yalnız görünürlük bayrakları; LabApp'i import etmek Lab'in ayrı chunk olmasını bozardı.
@@ -27,7 +28,7 @@ import { useGateway } from "./hooks/useGateway";
 import { useVoiceChannel } from "./hooks/useVoiceChannel";
 import { playMessageNotification } from "./notifications";
 import type { ThemeMode, VoiceSettings } from "./settings";
-import { loadVoiceSettings } from "./settings";
+import { loadVoiceSettings, saveVoiceSettings } from "./settings";
 import type { Channel, ChannelType, Member, Message, Server, ServerInviteList, User } from "./types";
 import { composeAttachmentMessage } from "./messageContent";
 
@@ -1214,7 +1215,7 @@ export default function App() {
             <strong>Bağlantı güvenli değil</strong>
             <span>
               Ses, kamera ve bildirimler bu oturumda çalışmayabilir. Adresi yalnız
-              {" "}<b>https://cekin.gen.tr</b> üzerinden açın ve sertifika uyarısını geçmeyin.
+              {" "}<b>https://nexus.cekin.gen.tr</b> üzerinden açın ve sertifika uyarısını geçmeyin.
             </span>
           </div>
         ) : null}
@@ -1304,6 +1305,20 @@ export default function App() {
           onChange={setVoiceSettings}
           selfStatus={gateway.selfStatus}
           onStatusChange={gateway.setStatus}
+        />
+      ) : null}
+      {voice.screenPickerOpen && voice.connected ? (
+        <ScreenSharePicker
+          settings={voiceSettings}
+          onSettingsChange={(patch) => {
+            setVoiceSettings((previous) => {
+              const next = { ...previous, ...patch };
+              saveVoiceSettings(next);
+              return next;
+            });
+          }}
+          onStart={voice.startScreenShare}
+          onCancel={voice.closeScreenPicker}
         />
       ) : null}
       {gateway.incomingCall && gateway.selfStatus.status !== "dnd" ? (

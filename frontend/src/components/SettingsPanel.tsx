@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { buildMicrophoneChain, createProcessingAudioContext } from "../audio/microphoneChain";
 import { SINK_ID_SUPPORTED, useMediaDevices } from "../hooks/useMediaDevices";
 import type { SelfStatus } from "../hooks/useGateway";
 import { desktopBridge } from "../desktopBridge";
@@ -95,7 +96,13 @@ export function SettingsPanel({
   const [micLevel, setMicLevel] = useState(0);
   const [micTesting, setMicTesting] = useState(false);
   const [camPreviewing, setCamPreviewing] = useState(false);
-  const micTestRef = useRef<{ ctx: AudioContext; stream: MediaStream; raf: number } | null>(null);
+  const [micMonitor, setMicMonitor] = useState(false);
+  const micTestRef = useRef<{
+    ctx: AudioContext;
+    stream: MediaStream;
+    raf: number;
+    dispose: () => void;
+  } | null>(null);
   const camStreamRef = useRef<MediaStream | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
@@ -107,6 +114,7 @@ export function SettingsPanel({
     const t = micTestRef.current;
     if (t) {
       cancelAnimationFrame(t.raf);
+      t.dispose();
       t.stream.getTracks().forEach((track) => track.stop());
       void t.ctx.close();
       micTestRef.current = null;
@@ -121,22 +129,45 @@ export function SettingsPanel({
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: buildAudioConstraints(settings),
       });
-      const ctx = new AudioContext();
+      // Test, görüşmedeki ile aynı işleme zincirini kullanır: duyduğun ses karşı tarafa giden sestir.
+      const ctx = createProcessingAudioContext();
       const source = ctx.createMediaStreamSource(stream);
+      const chain = buildMicrophoneChain(ctx, settings, () => {
+        for (const track of stream.getAudioTracks()) {
+          void track.applyConstraints({ noiseSuppression: true }).catch(() => {});
+        }
+      });
       const gain = ctx.createGain();
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 512;
       gain.gain.value = Math.max(0, Math.min(2, settings.inputVolume / 100));
-      source.connect(gain);
+      source.connect(chain.input);
+      chain.output.connect(gain);
       gain.connect(analyser);
+      let monitorElement: HTMLAudioElement | null = null;
+      if (micMonitor) {
+        const monitorDestination = ctx.createMediaStreamDestination();
+        gain.connect(monitorDestination);
+        monitorElement = new Audio();
+        monitorElement.srcObject = monitorDestination.stream;
+        await setElementSink(monitorElement, settings.outputDeviceId);
+        void monitorElement.play().catch(() => {});
+      }
+      const dispose = () => {
+        chain.dispose();
+        if (monitorElement) {
+          monitorElement.pause();
+          monitorElement.srcObject = null;
+        }
+      };
       const buffer = new Uint8Array(analyser.frequencyBinCount);
       const tick = () => {
         analyser.getByteFrequencyData(buffer);
         const avg = buffer.reduce((s, v) => s + v, 0) / buffer.length;
         setMicLevel(Math.min(100, Math.round((avg / 128) * 100)));
-        micTestRef.current = { ctx, stream, raf: requestAnimationFrame(tick) };
+        micTestRef.current = { ctx, stream, raf: requestAnimationFrame(tick), dispose };
       };
-      micTestRef.current = { ctx, stream, raf: requestAnimationFrame(tick) };
+      micTestRef.current = { ctx, stream, raf: requestAnimationFrame(tick), dispose };
       setMicTesting(true);
     } catch {
       setMicTesting(false);
@@ -147,6 +178,10 @@ export function SettingsPanel({
     settings.inputDeviceId,
     settings.inputVolume,
     settings.noiseSuppression,
+    settings.noiseSuppressionAi,
+    settings.noiseGateLevel,
+    settings.outputDeviceId,
+    micMonitor,
     stopMicTest,
   ]);
 
@@ -448,6 +483,15 @@ export function SettingsPanel({
               <div className="settings-panel__meter-fill" style={{ width: `${micLevel}%` }} />
             </div>
           </div>
+          <label className="settings-panel__radio">
+            <input
+              type="checkbox"
+              checked={micMonitor}
+              disabled={micTesting}
+              onChange={(e) => setMicMonitor(e.target.checked)}
+            />
+            Testte kendi sesimi dinle (kulaklık takın; gürültü önlemenin etkisini duyarsınız)
+          </label>
 
           <label className="settings-panel__field">
             <span>Hoparlör (çıkış)</span>
@@ -583,6 +627,34 @@ export function SettingsPanel({
             />
             Gürültü engelleme + düşük frekans temizleme
           </label>
+          <label className="settings-panel__radio settings-panel__radio--nested">
+            <input
+              type="checkbox"
+              checked={settings.noiseSuppressionAi}
+              disabled={!settings.noiseSuppression}
+              onChange={(e) => update({ noiseSuppressionAi: e.target.checked })}
+            />
+            Gelişmiş gürültü engelleme (yapay zekâ, RNNoise)
+          </label>
+          <label className="settings-panel__field">
+            <span>
+              Gürültü kapısı:{" "}
+              {settings.noiseGateLevel ? `${settings.noiseGateLevel} dB altını kes` : "kapalı"}
+            </span>
+            <input
+              type="range"
+              min={-80}
+              max={-20}
+              step={2}
+              // En sol konum kapalıdır; sağa çekildikçe daha yüksek sesler de kesilir.
+              value={settings.noiseGateLevel || -80}
+              aria-label="Gürültü kapısı eşiği"
+              onChange={(e) => {
+                const value = Number(e.target.value);
+                update({ noiseGateLevel: value <= -80 ? 0 : value });
+              }}
+            />
+          </label>
           <label className="settings-panel__radio">
             <input
               type="checkbox"
@@ -600,9 +672,12 @@ export function SettingsPanel({
             Otomatik kazanç kontrolü
           </label>
           <p className="settings-panel__hint">
-            Tarayıcının standart ses işleme desteğine ek olarak gürültü engelleme açıkken masa/klavye
-            titreşimi gibi düşük frekanslar yumuşakça süzülür ve ani seviye sıçramaları dengelenir.
-            Değişiklik kaydedilince görüşmeden çıkmadan uygulanır.
+            Gelişmiş gürültü engelleme klavye, fan, trafik ve evcil hayvan seslerini cihazınızda
+            çalışan küçük bir yapay zekâ modeliyle bastırır; ücretsizdir ve sesiniz hiçbir yere
+            gönderilmez. Kapalıysa tarayıcının standart gürültü engellemesi kullanılır. Gürültü
+            kapısı, seçilen seviyenin altındaki sesleri (nefes, uzaktaki konuşmalar) tamamen keser;
+            sesiniz kesik geliyorsa kaydırıcıyı sola çekin. Değişiklik kaydedilince görüşmeden
+            çıkmadan uygulanır.
           </p>
         </div>
 
@@ -809,9 +884,11 @@ export function SettingsPanel({
               <input
                 type="checkbox"
                 checked={settings.desktopAutoCheckUpdates}
-                onChange={(event) => update({ desktopAutoCheckUpdates: event.target.checked })}
+                onChange={(event) =>
+                  update({ desktopAutoCheckUpdates: event.target.checked, desktopAutoUpdateChoice: true })
+                }
               />
-              Açılışta güvenli güncelleme denetimi yap
+              Güncellemeleri otomatik indir (açılışta ve birkaç saatte bir denetler)
             </label>
             <div className="settings-panel__test-row">
               <button
@@ -828,8 +905,8 @@ export function SettingsPanel({
               ) : null}
             </div>
             <p className="settings-panel__hint">
-              Production paketleri kod imzalı olmalı; istemci yalnız yayın metadata'sındaki
-              doğrulanmış SHA-512 özetiyle eşleşen NSIS paketini kurar.
+              Güncellemeler HTTPS üzerinden indirilir ve yalnız yayın bilgisindeki SHA-512 özetiyle
+              eşleşen paket kurulur. Hazır olunca bildirim gelir; Nexus'tan çıkınca da kurulur.
             </p>
           </div>
         ) : null}

@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { coreApi, getToken } from "../api/client";
-import { webSocketUrl } from "../desktopBridge";
+import { startDesktopShareAudio, stopDesktopShareAudio } from "../audio/desktopShareAudio";
+import { buildMicrophoneChain, createProcessingAudioContext, type MicrophoneChain } from "../audio/microphoneChain";
+import { desktopBridge, webSocketUrl } from "../desktopBridge";
 import { AUDIO_BITRATE, VIDEO_QUALITY_PRESETS, buildAudioConstraints } from "../settings";
 import type { VoiceSettings } from "../settings";
 import { usePushToTalk } from "./usePushToTalk";
@@ -96,6 +98,8 @@ interface OutgoingAudioGraph {
   localSoundboardElement: HTMLAudioElement;
   /** Dinleyici bazlı mikslerin tamamı. Anahtar: dinleyicinin kullanıcı kimliği. */
   peerMixes: Map<number, PeerAudioMix>;
+  /** Mikrofon gürültü işleme zinciri (RNNoise, gürültü kapısı, filtreler). */
+  microphoneChain: MicrophoneChain | null;
 }
 
 export interface VoiceConnectionQuality {
@@ -263,6 +267,57 @@ function buildCameraConstraints(vs: VoiceSettings, deviceId: string | null): Med
     height: { ideal: preset.height, max: preset.height },
     frameRate: { ideal: vs.videoFrameRate, max: vs.videoFrameRate },
   };
+}
+
+/** Ortak çizim tahtası mesajı (sunucudan gelen `wb-*` olayları). */
+export type WhiteboardMessage = { type: string } & Record<string, unknown>;
+export type WhiteboardListener = (message: WhiteboardMessage) => void;
+
+/** Paylaş penceresinden gelen seçim. `sourceId` yalnız masaüstü uygulamasında doludur. */
+export interface ScreenShareRequest {
+  sourceId: string | null;
+  audio: boolean;
+}
+
+async function requestDisplayStream(
+  vs: VoiceSettings,
+  request: ScreenShareRequest,
+): Promise<MediaStream> {
+  // Masaüstünde (Windows 10 20348+/11) yayın sesi ayrı bir yardımcıdan gelir: Nexus'un kendi
+  // çaldığı sesler, yani görüşmedeki konuşmalar yayına girmez ve izleyenler kendi seslerini
+  // yankı olarak duymaz. Pencere paylaşımında yalnız o uygulamanın sesi gider.
+  const helperAudio = Boolean(
+    request.audio && request.sourceId && (await desktopBridge.isShareAudioSupported()),
+  );
+  const browserAudio = request.audio && !helperAudio;
+  if (request.sourceId) {
+    await desktopBridge.chooseScreenSource({ id: request.sourceId, audio: browserAudio });
+  }
+  // Yayın sesi işlenmeden gider (müzik/oyun sesi konuşma gibi filtrelenmemeli).
+  // restrictOwnAudio: tarayıcı sekme/sistem sesinde Nexus'un kendi sesini dışarıda bırakmayı ister.
+  const audio = browserAudio
+    ? ({
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        restrictOwnAudio: true,
+        suppressLocalAudioPlayback: false,
+      } as MediaTrackConstraints)
+    : false;
+  const options = {
+    video: buildScreenConstraints(vs),
+    audio,
+    systemAudio: browserAudio ? "include" : "exclude",
+    selfBrowserSurface: "exclude",
+    surfaceSwitching: "include",
+  } as DisplayMediaStreamOptions;
+  const stream = await navigator.mediaDevices.getDisplayMedia(options);
+  if (helperAudio && request.sourceId) {
+    // Yardımcı beklenmedik biçimde kapanırsa iz sessiz kalır; görüntü paylaşımı sürer.
+    const shared = await startDesktopShareAudio(request.sourceId, () => undefined);
+    if (shared) stream.addTrack(shared.track);
+  }
+  return stream;
 }
 
 function buildScreenConstraints(vs: VoiceSettings): MediaTrackConstraints {
@@ -506,6 +561,8 @@ export function useVoiceChannel(channelId: number | null, voiceSettings: VoiceSe
   const [localCameraStream, setLocalCameraStream] = useState<MediaStream | null>(null);
   const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
   const [screenAudioEnabled, setScreenAudioEnabled] = useState(false);
+  const [screenPickerOpen, setScreenPickerOpen] = useState(false);
+  const whiteboardListenersRef = useRef(new Set<WhiteboardListener>());
   const [remoteStreams, setRemoteStreams] = useState<Map<string, RemoteVideoStream>>(new Map());
   const [ignoredRemoteVideoIds, setIgnoredRemoteVideoIds] = useState<Set<number>>(new Set());
   const [ignoredRemoteScreenIds, setIgnoredRemoteScreenIds] = useState<Set<number>>(new Set());
@@ -560,7 +617,7 @@ export function useVoiceChannel(channelId: number | null, voiceSettings: VoiceSe
   const preDeafenMutedRef = useRef(false); // deafen açılmadan önceki mute durumu
   // Video kontrol fonksiyonları connect effect'i içinde tanımlanır; dışarıya sabit ref ile köprülenir.
   const videoControlRef = useRef<{
-    startVideo: (kind: "camera" | "screen") => Promise<void>;
+    startVideo: (kind: "camera" | "screen", share?: ScreenShareRequest) => Promise<void>;
     stopVideo: (kind: "camera" | "screen") => void;
     applyQuality: () => Promise<void>;
   } | null>(null);
@@ -652,6 +709,7 @@ export function useVoiceChannel(channelId: number | null, voiceSettings: VoiceSe
         mix.destination.stream.getTracks().forEach((track) => track.stop()),
       );
       previousGraph.peerMixes.clear();
+      previousGraph.microphoneChain?.dispose();
       void previousGraph.context.close();
     }
     microphoneGraphRef.current = null;
@@ -663,7 +721,7 @@ export function useVoiceChannel(channelId: number | null, voiceSettings: VoiceSe
     );
     if (!hasMicrophone && !hasScreenAudio && !ensureSoundboardOutput) return null;
 
-    const context = new AudioContext();
+    const context = createProcessingAudioContext();
     const gain = context.createGain();
     const soundboardGain = context.createGain();
     const screenGain = context.createGain();
@@ -682,25 +740,17 @@ export function useVoiceChannel(channelId: number | null, voiceSettings: VoiceSe
       ? 0
       : Math.max(0, Math.min(2, voiceSettingsRef.current.inputVolume / 100));
 
+    let microphoneChain: MicrophoneChain | null = null;
     if (hasMicrophone && microphoneStream) {
       const source = context.createMediaStreamSource(microphoneStream);
-      if (voiceSettingsRef.current.noiseSuppression) {
-        const highPass = context.createBiquadFilter();
-        const compressor = context.createDynamicsCompressor();
-        highPass.type = "highpass";
-        highPass.frequency.value = 80;
-        highPass.Q.value = 0.7;
-        compressor.threshold.value = -24;
-        compressor.knee.value = 18;
-        compressor.ratio.value = 3;
-        compressor.attack.value = 0.003;
-        compressor.release.value = 0.25;
-        source.connect(highPass);
-        highPass.connect(compressor);
-        compressor.connect(gain);
-      } else {
-        source.connect(gain);
-      }
+      microphoneChain = buildMicrophoneChain(context, voiceSettingsRef.current, () => {
+        // RNNoise yüklenemedi (eski tarayıcı vb.): tarayıcının kendi gürültü engellemesine dön.
+        for (const track of microphoneStream.getAudioTracks()) {
+          void track.applyConstraints({ noiseSuppression: true }).catch(() => {});
+        }
+      });
+      source.connect(microphoneChain.input);
+      microphoneChain.output.connect(gain);
     }
     gain.connect(destination);
     gain.connect(screenDestination);
@@ -733,6 +783,7 @@ export function useVoiceChannel(channelId: number | null, voiceSettings: VoiceSe
       localSoundboardDestination,
       localSoundboardElement,
       peerMixes: new Map(),
+      microphoneChain,
     };
     return destination.stream;
   }, []);
@@ -1092,6 +1143,7 @@ export function useVoiceChannel(channelId: number | null, voiceSettings: VoiceSe
         mix.destination.stream.getTracks().forEach((track) => track.stop()),
       );
       outgoingGraph.peerMixes.clear();
+      outgoingGraph.microphoneChain?.dispose();
       void outgoingGraph.context.close();
     }
     microphoneGraphRef.current = null;
@@ -1099,6 +1151,7 @@ export function useVoiceChannel(channelId: number | null, voiceSettings: VoiceSe
     cameraTrackRef.current?.stop();
     screenTrackRef.current?.stop();
     screenAudioStreamRef.current?.getTracks().forEach((track) => track.stop());
+    stopDesktopShareAudio();
     cameraTrackRef.current = null;
     screenTrackRef.current = null;
     screenAudioStreamRef.current = null;
@@ -1110,6 +1163,7 @@ export function useVoiceChannel(channelId: number | null, voiceSettings: VoiceSe
     setDeafened(false);
     setLocalCameraStream(null);
     setLocalScreenStream(null);
+    setScreenPickerOpen(false);
     setScreenAudioEnabled(false);
     setRemoteStreams(new Map());
     ignoredRemoteVideoIdsRef.current = new Set();
@@ -1628,7 +1682,7 @@ export function useVoiceChannel(channelId: number | null, voiceSettings: VoiceSe
       if (cancelled || !navigator.onLine) return;
       if (!window.isSecureContext) {
         setError(
-          "Sesli sohbet güvenli bir HTTPS bağlantısı gerektirir. Sertifika uyarısını geçmeyin; https://cekin.gen.tr adresini kullanın.",
+          "Sesli sohbet güvenli bir HTTPS bağlantısı gerektirir. Sertifika uyarısını geçmeyin; https://nexus.cekin.gen.tr adresini kullanın.",
         );
         return;
       }
@@ -1712,6 +1766,20 @@ export function useVoiceChannel(channelId: number | null, voiceSettings: VoiceSe
       // tek kuyrukta işleyerek aynı RTCPeerConnection üzerinde yarışmalarını engelle.
       let signalingQueue = Promise.resolve();
       ws.onmessage = (event) => {
+        // Tahta mesajları SDP kuyruğunu beklemeden doğrudan tahtaya iletilir.
+        if (typeof event.data === "string" && event.data.includes('"wb-')) {
+          try {
+            const parsed = JSON.parse(event.data) as WhiteboardMessage;
+            if (typeof parsed.type === "string" && parsed.type.startsWith("wb-")) {
+              if (!cancelled && wsRef.current === ws) {
+                whiteboardListenersRef.current.forEach((listener) => listener(parsed));
+              }
+              return;
+            }
+          } catch {
+            // Geçersiz JSON'u normal kuyruk ele alır.
+          }
+        }
         signalingQueue = signalingQueue.then(async () => {
           if (cancelled || wsRef.current !== ws) return;
           try {
@@ -1958,7 +2026,10 @@ export function useVoiceChannel(channelId: number | null, voiceSettings: VoiceSe
     }
 
     // Video başlatma/durdurma yardımcıları connect kapsamında tanımlanır (peersRef üzerinden çalışır).
-    async function startVideo(kind: "camera" | "screen") {
+    async function startVideo(
+      kind: "camera" | "screen",
+      share: ScreenShareRequest = { sourceId: null, audio: true },
+    ) {
       try {
         const currentSettings = voiceSettingsRef.current;
         const camId = currentSettings.cameraDeviceId;
@@ -1967,12 +2038,7 @@ export function useVoiceChannel(channelId: number | null, voiceSettings: VoiceSe
             ? await navigator.mediaDevices.getUserMedia({
                 video: buildCameraConstraints(currentSettings, camId),
               })
-            : await navigator.mediaDevices.getDisplayMedia({
-                video: buildScreenConstraints(currentSettings),
-                // Chrome/Edge'de kullanıcı paylaşım penceresindeki "sekme/sistem sesini paylaş"
-                // seçeneğini açarsa ses aynı WebRTC audio hattına güvenle karıştırılır.
-                audio: true,
-              });
+            : await requestDisplayStream(currentSettings, share);
         const track = stream.getVideoTracks()[0];
         if (!track) return;
 
@@ -2034,6 +2100,7 @@ export function useVoiceChannel(channelId: number | null, voiceSettings: VoiceSe
             await replaceOutgoingAudioStream(mixedAudio);
           } catch {
             screenAudioStreamRef.current?.getTracks().forEach((audioTrack) => audioTrack.stop());
+            stopDesktopShareAudio();
             screenAudioStreamRef.current = null;
             setScreenAudioEnabled(false);
             const microphoneOnly = rebuildOutgoingAudioStream(
@@ -2115,6 +2182,7 @@ export function useVoiceChannel(channelId: number | null, voiceSettings: VoiceSe
       else {
         setLocalScreenStream(null);
         screenAudioStreamRef.current?.getTracks().forEach((audioTrack) => audioTrack.stop());
+        stopDesktopShareAudio();
         screenAudioStreamRef.current = null;
         setScreenAudioEnabled(false);
         try {
@@ -2415,6 +2483,8 @@ export function useVoiceChannel(channelId: number | null, voiceSettings: VoiceSe
   }, [
     voiceSettings.inputDeviceId,
     voiceSettings.noiseSuppression,
+    voiceSettings.noiseSuppressionAi,
+    voiceSettings.noiseGateLevel,
     voiceSettings.echoCancellation,
     voiceSettings.autoGainControl,
   ]);
@@ -2453,13 +2523,33 @@ export function useVoiceChannel(channelId: number | null, voiceSettings: VoiceSe
     }
   }, [localCameraStream]);
 
+  // Paylaş düğmesi önce uygulama içi seçim penceresini açar; yayın oradan başlar.
   const toggleScreenShare = useCallback(() => {
     if (localScreenStream) {
       videoControlRef.current?.stopVideo("screen");
     } else {
-      void videoControlRef.current?.startVideo("screen");
+      setScreenPickerOpen(true);
     }
   }, [localScreenStream]);
+
+  const startScreenShare = useCallback((request: ScreenShareRequest) => {
+    setScreenPickerOpen(false);
+    void videoControlRef.current?.startVideo("screen", request);
+  }, []);
+
+  const closeScreenPicker = useCallback(() => setScreenPickerOpen(false), []);
+
+  const sendWhiteboard = useCallback(
+    (message: WhiteboardMessage) => sendWebSocketJson(wsRef.current, message),
+    [],
+  );
+
+  const subscribeWhiteboard = useCallback((listener: WhiteboardListener) => {
+    whiteboardListenersRef.current.add(listener);
+    return () => {
+      whiteboardListenersRef.current.delete(listener);
+    };
+  }, []);
 
   const handlePttChange = useCallback(
     (active: boolean) => {
@@ -2494,6 +2584,11 @@ export function useVoiceChannel(channelId: number | null, voiceSettings: VoiceSe
     toggleDeafen,
     toggleCamera,
     toggleScreenShare,
+    screenPickerOpen,
+    startScreenShare,
+    closeScreenPicker,
+    sendWhiteboard,
+    subscribeWhiteboard,
     toggleRemoteVideo,
     setRemoteVolume,
     setPeerSourceVolume,

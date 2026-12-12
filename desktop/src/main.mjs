@@ -18,10 +18,11 @@ import {
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, normalize, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createShareAudioController } from "./shareAudio.mjs";
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 const DEV_URL = process.env.NEXUS_DESKTOP_DEV_URL || "";
-const DEFAULT_SERVER_URL = "https://cekin.gen.tr";
+const DEFAULT_SERVER_URL = "https://nexus.cekin.gen.tr";
 const SERVER_URL = validateServerUrl(process.env.NEXUS_SERVER_URL || DEFAULT_SERVER_URL);
 const DEV_RENDERER_ORIGIN = DEV_URL ? new URL(DEV_URL).origin : null;
 
@@ -51,7 +52,7 @@ const DEFAULT_PREFERENCES = Object.freeze({
   closeBehavior: "tray",
   openAtLogin: false,
   startMinimized: false,
-  autoCheckUpdates: false,
+  autoCheckUpdates: true,
   overlayEnabled: false,
   keybinds: {
     pushToTalk: "CapsLock",
@@ -76,6 +77,17 @@ let lastVoiceState = {
   participants: [],
 };
 let updateStatus = { state: "idle", message: "Güncelleme denetimi hazır." };
+// Uygulama içi paylaşım penceresinde seçilen kaynak. getDisplayMedia çağrısı birkaç saniye
+// içinde gelmezse geçersiz sayılır; böylece eski bir seçim habersiz yeniden kullanılmaz.
+let pendingScreenShare = null;
+const SCREEN_SHARE_CHOICE_TTL_MS = 15_000;
+// Yayın sesi yardımcısı (native/NexusAudioCapture.exe): Windows'un uygulama bazlı ses yakalama
+// API'si ile Nexus'un kendi çaldığı sesi (görüşmedeki konuşmaları) yayından çıkarır.
+const shareAudio = createShareAudioController(() =>
+  app.isPackaged
+    ? join(process.resourcesPath, "native", "NexusAudioCapture.exe")
+    : join(CURRENT_DIR, "..", "native", "NexusAudioCapture.exe"),
+);
 let updater = null;
 
 function validateServerUrl(value) {
@@ -142,7 +154,7 @@ function sanitizePreferences(value) {
     closeBehavior: incoming.closeBehavior === "quit" ? "quit" : "tray",
     openAtLogin: Boolean(incoming.openAtLogin),
     startMinimized: Boolean(incoming.startMinimized),
-    autoCheckUpdates: Boolean(incoming.autoCheckUpdates),
+    autoCheckUpdates: incoming.autoCheckUpdates !== false,
     overlayEnabled: Boolean(incoming.overlayEnabled),
     keybinds: sanitizeKeybinds(incoming.keybinds),
   };
@@ -483,6 +495,15 @@ async function configureKeybinds(keybinds) {
   return { globalPttAvailable: false, errors };
 }
 
+const UPDATE_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
+
+function installDownloadedUpdate() {
+  if (!updater || updateStatus.state !== "downloaded") return;
+  isQuitting = true;
+  // Sessiz kurulum: önceki kurulum klasörüne yazar, sihirbaz göstermez, ardından Nexus'u açar.
+  updater.quitAndInstall(true, true);
+}
+
 async function configureUpdater() {
   if (!app.isPackaged) return;
   try {
@@ -511,11 +532,26 @@ async function configureUpdater() {
         version: info.version,
       });
       sendAction({ type: "update-downloaded" });
+      if (Notification.isSupported()) {
+        const notification = new Notification({
+          title: "Nexus güncellemesi hazır",
+          body: `${info.version} sürümü indirildi. Kurmak için tıkla; Nexus birkaç saniyede yeniden açılır. Tıklamazsan Nexus'tan çıkınca kurulur.`,
+          silent: true,
+        });
+        notification.on("click", () => installDownloadedUpdate());
+        notification.show();
+      }
     });
     updater.on("error", (error) =>
       publishUpdateStatus({ state: "error", message: `Güncelleme hatası: ${error.message}` }),
     );
-    if (preferences.autoCheckUpdates) void updater.checkForUpdatesAndNotify();
+    if (preferences.autoCheckUpdates) void updater.checkForUpdates().catch(() => undefined);
+    // Uygulama tepside günlerce açık kalabildiği için yalnız açılışta denetlemek yetmez.
+    setInterval(() => {
+      if (preferences.autoCheckUpdates && updateStatus.state !== "downloading" && updateStatus.state !== "downloaded") {
+        void updater.checkForUpdates().catch(() => undefined);
+      }
+    }, UPDATE_CHECK_INTERVAL_MS).unref?.();
   } catch (error) {
     publishUpdateStatus({
       state: "error",
@@ -605,6 +641,28 @@ function configureSessionSecurity() {
       callback({});
       return;
     }
+    const choice = pendingScreenShare;
+    pendingScreenShare = null;
+    if (choice && Date.now() - choice.at < SCREEN_SHARE_CHOICE_TTL_MS) {
+      try {
+        const sources = await desktopCapturer.getSources({
+          types: ["screen", "window"],
+          thumbnailSize: { width: 0, height: 0 },
+          fetchWindowIcons: false,
+        });
+        const source = sources.find((candidate) => candidate.id === choice.id);
+        if (!source) {
+          callback({});
+          return;
+        }
+        // Yardımcı desteklenmiyorsa yedek yol: Chromium "loopback" tüm sistem sesini yakalar.
+        // Bu yol Nexus'un kendi çaldığı sesi de içerir; o yüzden yalnız eski Windows'ta kullanılır.
+        callback(choice.audio && request.audioRequested ? { video: source, audio: "loopback" } : { video: source });
+      } catch {
+        callback({});
+      }
+      return;
+    }
     try {
       const sources = await desktopCapturer.getSources({
         types: ["screen", "window"],
@@ -665,7 +723,7 @@ function registerIpcHandlers() {
     savePreferences();
     applyLoginPreference();
     await configureKeybinds(preferences.keybinds);
-    if (!previousAutoCheck && preferences.autoCheckUpdates && updater) void updater.checkForUpdatesAndNotify();
+    if (!previousAutoCheck && preferences.autoCheckUpdates && updater) void updater.checkForUpdates().catch(() => undefined);
     refreshTrayMenu();
     return preferences;
   });
@@ -710,6 +768,47 @@ function registerIpcHandlers() {
     notification.on("click", showMainWindow);
     notification.show();
   });
+  ipcMain.handle("screen:get-sources", async (event) => {
+    assertTrustedRenderer(event);
+    const sources = await desktopCapturer.getSources({
+      types: ["screen", "window"],
+      thumbnailSize: { width: 384, height: 216 },
+      fetchWindowIcons: true,
+    });
+    const ownTitles = new Set(BrowserWindow.getAllWindows().map((window) => window.getTitle()));
+    return sources
+      .filter((source) => source.id.startsWith("screen:") || !ownTitles.has(source.name))
+      .slice(0, 40)
+      .map((source, index) => ({
+        id: source.id,
+        name: source.name || (source.id.startsWith("screen:") ? `Ekran ${index + 1}` : "Pencere"),
+        kind: source.id.startsWith("screen:") ? "screen" : "window",
+        thumbnail: source.thumbnail.isEmpty() ? null : source.thumbnail.toDataURL(),
+        icon: source.appIcon && !source.appIcon.isEmpty() ? source.appIcon.toDataURL() : null,
+      }));
+  });
+  ipcMain.handle("screen:choose-source", (event, choice) => {
+    assertTrustedRenderer(event);
+    if (!choice || typeof choice.id !== "string" || !/^(screen|window):[\w:.-]{1,120}$/.test(choice.id)) {
+      throw new Error("Geçersiz paylaşım kaynağı.");
+    }
+    pendingScreenShare = { id: choice.id, audio: choice.audio === true, at: Date.now() };
+  });
+  ipcMain.handle("share-audio:supported", (event) => {
+    assertTrustedRenderer(event);
+    return shareAudio.supported();
+  });
+  ipcMain.handle("share-audio:start", (event, sourceId) => {
+    assertTrustedRenderer(event);
+    if (typeof sourceId !== "string" || !/^(screen|window):[\w:.-]{1,120}$/.test(sourceId)) {
+      throw new Error("Geçersiz paylaşım kaynağı.");
+    }
+    return shareAudio.start(event.sender, sourceId);
+  });
+  ipcMain.handle("share-audio:stop", (event) => {
+    assertTrustedRenderer(event);
+    shareAudio.stop();
+  });
   ipcMain.handle("overlay:open", (event) => {
     assertTrustedRenderer(event);
     createOverlayWindow();
@@ -727,10 +826,7 @@ function registerIpcHandlers() {
   });
   ipcMain.handle("updates:install", (event) => {
     assertTrustedRenderer(event);
-    if (updater && updateStatus.state === "downloaded") {
-      isQuitting = true;
-      updater.quitAndInstall(false, true);
-    }
+    installDownloadedUpdate();
   });
 }
 
@@ -762,6 +858,7 @@ app.on("before-quit", () => {
 
 app.on("will-quit", () => {
   globalShortcut.unregisterAll();
+  shareAudio.stop();
   try {
     nativeHook?.stop();
     nativeHook?.removeAllListeners();

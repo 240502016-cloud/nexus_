@@ -13,6 +13,7 @@ build/
 .electron-runtime-cache/
 desktop/release/
 desktop/release-*/
+desktop/native/*.exe
 desktop/assets/icon.ico
 desktop/assets/icon.png
 *.tsbuildinfo

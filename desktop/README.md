@@ -7,7 +7,7 @@ Backend/veritabanı için ayrı bir masaüstü kurulumu gerekmez.
 
 - Windows 10/11 x64
 - Node.js (yalnız geliştirme/paketleme için)
-- Çalışan Nexus sunucusu; varsayılan `https://cekin.gen.tr`
+- Çalışan Nexus sunucusu; varsayılan `https://nexus.cekin.gen.tr`
 
 ## Geliştirme
 
@@ -33,17 +33,26 @@ Start Menu ve masaüstü kısayollarını oluşturur ve Windows'un standart kald
 
 ## Release ve auto-update
 
-Production sürümü yayınlamadan önce Windows kod imzası yapılandırılmalıdır. Aynı build'den çıkan:
+Aynı build'den çıkan:
 
 - `NexusSetup-*.exe`
 - `NexusSetup-*.exe.blockmap`
 - `latest.yml`
 
-dosyaları birlikte `https://cekin.gen.tr/desktop-updates/` altında yayınlanır. Metadata veya
-installer'ı farklı build'lerden karıştırmak checksum doğrulamasını bozar. Güncelleme denetimi ilk
-kurulumda kapalıdır; kullanıcı Ayarlar → Gelişmiş bölümünden açar. İstemci update paketinin
-Authenticode publisher değerini açıkça `Nexus Communication Platform` olarak doğrular; production
-sertifikasının subject/common-name değeri bununla aynı olmalıdır.
+dosyaları birlikte `https://nexus.cekin.gen.tr/desktop-updates/` altında yayınlanır. Metadata veya
+installer'ı farklı build'lerden karıştırmak checksum doğrulamasını bozar. Sonra
+`Nexus-Kurulum.exe` sembolik bağlantısı yeni installer'a yönlendirilir (`/indir` onu indirir).
+
+Otomatik güncelleme 1.0.2'den itibaren varsayılan olarak açıktır: istemci açılışta ve dört saatte
+bir `latest.yml`'yi denetler, yeni sürümü arka planda indirir, bildirim gösterir; bildirime
+tıklanınca ya da Nexus'tan çıkılınca sessizce kurar. Kullanıcı Ayarlar → Gelişmiş'ten kapatabilir.
+
+Kod imzası henüz yok: installer imzasızdır (Windows SmartScreen uyarı verir) ve
+`win.verifyUpdateCodeSignature` bu yüzden `false`'tur. Paket bütünlüğü HTTPS ve `latest.yml`'deki
+SHA-512 özetiyle doğrulanır. Kod imzalama sertifikası alındığında `verifyUpdateCodeSignature`
+yeniden `true` yapılmalı; sertifikanın subject/common-name değeri `signtoolOptions.publisherName`
+(`Nexus Communication Platform`) ile aynı olmalıdır. 1.0.1 imza doğrulamasıyla derlendiği için
+1.0.1 kullanıcıları 1.0.2'yi bir kez `/indir`'den elle kurmalıdır.
 
 ## Runtime güvenliği
 
